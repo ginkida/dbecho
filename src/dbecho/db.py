@@ -84,16 +84,30 @@ _WRITE_RE = re.compile(
 )
 
 # Functions that read/write the server filesystem, manipulate large objects,
-# reach other databases, or flip GUCs. Even under a read-only transaction these
-# are exfiltration / escape vectors, so block them as defense-in-depth. The
-# trailing "(" requires an actual call, so a column merely *named* set_config
-# or dblink still passes; \b + string/identifier stripping keep prefixed names
-# (dblink_count, set_config_value) safe too.
+# reach other databases, flip GUCs, signal the server, or run SQL handed to them
+# as a string (which no text-level check can see into). Even under a read-only
+# transaction these are exfiltration / escape vectors, so block whole families
+# as defense-in-depth. The trailing "(" requires an actual call, so a column
+# merely *named* set_config or dblink_count still passes. Matched against
+# _strip_strings_and_comments(..., keep_identifiers=True): to PostgreSQL
+# "pg_read_file"(...) is the same call as pg_read_file(...).
 _BLOCKED_FUNC_RE = re.compile(
-    r"\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|lo_import|"
-    r"lo_export|lo_put|lo_get|lo_from_bytea|dblink|dblink_exec|set_config)\s*\(",
+    r"(?<![\w$])("
+    r"pg_read_\w+|pg_ls_\w+|pg_stat_file|"
+    r"lo_\w+|loread|lowrite|"
+    r"dblink\w*|"
+    r"set_config|"
+    r"query_to_xml\w*|cursor_to_xml\w*|ts_stat|ts_rewrite|crosstab\w*|connectby|"
+    r"pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|"
+    r"pg_promote|pg_switch_wal|pg_create_restore_point"
+    r")\s*\(",
     re.IGNORECASE,
 )
+
+# An E'...' literal continued on a later line ('a' <newline> 'b') stays in
+# backslash-escape mode in PostgreSQL. Nobody writes that by hand, so it is
+# refused instead of modelled.
+_STRING_CONTINUATION_RE = re.compile(r"(?:\s|--[^\r\n]*)*'")
 
 # Metadata ABOUT a secret is not the secret: token_count, password_changed_at,
 # otp_enabled, has_password are legitimate analytics columns (counts, flags,
@@ -195,90 +209,125 @@ def _safe_conn_error(exc: Exception) -> str:
     return "connection error"
 
 
-def _strip_strings_and_comments(sql: str) -> str:
+def _is_ident_char(c: str) -> bool:
+    """True for characters PostgreSQL accepts inside an unquoted identifier."""
+    return c in "_$" or (c.isascii() and c.isalnum()) or ord(c) >= 0x80
+
+
+def _strip_strings_and_comments(sql: str, *, keep_identifiers: bool = False) -> str:
     """Replace SQL string literals, quoted identifiers, and comments with
     single spaces so structural checks don't trip on their content.
 
-    Handles: single-quoted strings (with '' escape), double-quoted identifiers
-    (with "" escape), dollar-quoted strings ($tag$...$tag$), line comments
-    (-- to end of line), block comments (/* ... */, nested).
+    Handles: single-quoted strings (with '' escape), E'...' strings (which also
+    take backslash escapes), double-quoted identifiers (with "" escape),
+    dollar-quoted strings ($tag$...$tag$), line comments (-- to end of line),
+    block comments (/* ... */, nested).
+
+    Every check downstream is only as good as this function agreeing with the
+    server about where a literal ends: text wrongly taken for a literal is text
+    nobody checks. So anything unterminated, or too unusual to be worth
+    modelling, raises ValueError instead of being guessed at.
+
+    With ``keep_identifiers`` a quoted identifier is replaced by its content, so
+    a quoted function name can still be recognised.
     """
     out: list[str] = []
     i = 0
     n = len(sql)
     while i < n:
         c = sql[i]
-        if c == "-" and i + 1 < n and sql[i + 1] == "-":
-            while i < n and sql[i] != "\n":
+        prev_ident = i > 0 and _is_ident_char(sql[i - 1])
+        if sql.startswith("--", i):
+            # PostgreSQL ends a line comment at \r as well as at \n.
+            while i < n and sql[i] not in "\r\n":
                 i += 1
             out.append(" ")
             continue
-        if c == "/" and i + 1 < n and sql[i + 1] == "*":
+        if sql.startswith("/*", i):
             depth = 1
             i += 2
-            while i + 1 < n and depth > 0:
-                if sql[i] == "/" and sql[i + 1] == "*":
+            while i < n and depth > 0:
+                if sql.startswith("/*", i):
                     depth += 1
                     i += 2
-                elif sql[i] == "*" and sql[i + 1] == "/":
+                elif sql.startswith("*/", i):
                     depth -= 1
                     i += 2
                 else:
                     i += 1
+            if depth:
+                raise ValueError("Unterminated comment")
             out.append(" ")
             continue
         if c == "'":
+            # E'...' only when the E is a token of its own, not the tail of a name.
+            escapes = (
+                i > 0
+                and sql[i - 1] in "eE"
+                and not (i > 1 and _is_ident_char(sql[i - 2]))
+            )
             i += 1
+            closed = False
             while i < n:
+                if escapes and sql[i] == "\\":
+                    i += 2
+                    continue
                 if sql[i] == "'":
                     if i + 1 < n and sql[i + 1] == "'":
                         i += 2
                         continue
                     i += 1
+                    closed = True
                     break
                 i += 1
+            if not closed:
+                raise ValueError("Unterminated string literal")
+            if escapes and _STRING_CONTINUATION_RE.match(sql, i):
+                raise ValueError("Multi-line continuation of E'...' is not supported")
             out.append(" ")
             continue
         if c == '"':
+            if keep_identifiers and re.search(r"(?<![\w$])[uU]&\Z", sql[:i]):
+                raise ValueError('U&"..." identifiers are not supported')
             i += 1
+            start = i
+            closed = False
             while i < n:
                 if sql[i] == '"':
                     if i + 1 < n and sql[i + 1] == '"':
                         i += 2
                         continue
-                    i += 1
+                    closed = True
                     break
                 i += 1
-            out.append(" ")
+            if not closed:
+                raise ValueError("Unterminated quoted identifier")
+            out.append(f" {sql[start:i]}" if keep_identifiers else " ")
+            i += 1
             continue
-        if c == "$":
+        # "$" is legal inside an identifier (a$b$), where it opens nothing.
+        if c == "$" and not prev_ident:
             j = i + 1
             # $1, $2... are positional parameters in PostgreSQL, not dollar-quote
-            # tags (tags cannot start with a digit). Treating them as quotes
-            # would diverge from the server's parsing.
-            if j < n and sql[j].isdigit():
-                out.append(c)
-                i += 1
-                continue
-            while j < n and (sql[j] == "_" or sql[j].isalnum()):
-                j += 1
-            if j < n and sql[j] == "$":
-                tag = sql[i : j + 1]
-                k = j + 1
-                while k < n:
-                    if sql[k : k + len(tag)] == tag:
-                        k += len(tag)
-                        break
-                    k += 1
-                i = k
-                out.append(" ")
-                continue
+            # tags (tags cannot start with an ASCII digit). Treating them as
+            # quotes would diverge from the server's parsing.
+            if not (j < n and sql[j] in "0123456789"):
+                while j < n and sql[j] != "$" and _is_ident_char(sql[j]):
+                    j += 1
+                if j < n and sql[j] == "$":
+                    tag = sql[i : j + 1]
+                    end = sql.find(tag, j + 1)
+                    if end < 0:
+                        raise ValueError("Unterminated dollar-quoted string")
+                    i = end + len(tag)
+                    out.append(" ")
+                    continue
         out.append(c)
         i += 1
     return "".join(out)
 
 
-def _validate_explain_body(clean: str) -> None:
+def _validate_explain_body(clean: str, with_identifiers: str) -> None:
     """Enforce: the body of EXPLAIN ANALYZE must be SELECT/WITH/SHOW.
 
     Handles both `EXPLAIN ANALYZE body` and `EXPLAIN (ANALYZE, ...) body`.
@@ -314,7 +363,7 @@ def _validate_explain_body(clean: str) -> None:
             raise ValueError(
                 "EXPLAIN ANALYZE with data-modifying statements is not allowed"
             )
-        if _BLOCKED_FUNC_RE.search(rest):
+        if _BLOCKED_FUNC_RE.search(with_identifiers):
             raise ValueError(
                 "Query uses a blocked function (filesystem/large-object/dblink/"
                 "set_config access is not allowed)"
@@ -407,14 +456,19 @@ class DatabaseManager:
     def _connect(self, db: DatabaseConfig) -> Generator[psycopg.Connection, None, None]:
         # default_transaction_read_only is the load-bearing write barrier (the
         # SQL whitelist is defense-in-depth on top). The read-only guarantee
-        # also depends on the ";"-ban: with one statement per connection, a
-        # SET TRANSACTION READ WRITE can never be batched with a write.
+        # only holds while user SQL is one statement per connection, or a
+        # SET TRANSACTION READ WRITE could be batched with a write: query()
+        # sends it with single_statement=True so the server enforces that, and
+        # validate_sql's ";" ban is the second layer.
+        # standard_conforming_strings is pinned because the validator's idea of
+        # where a plain '...' literal ends depends on it.
         # Session-level statement_timeout / idle_in_transaction timeouts are
         # backstops in case any future code path runs without a deadline; the
         # per-query SET LOCAL still tightens statement_timeout per call.
         timeout_ms = self._settings.query_timeout * 1000
         options = (
             f"-c default_transaction_read_only=on"
+            f" -c standard_conforming_strings=on"
             f" -c statement_timeout={timeout_ms}"
             f" -c idle_in_transaction_session_timeout={max(timeout_ms, 30000)}"
         )
@@ -476,14 +530,25 @@ class DatabaseManager:
             cur.execute(SQL("RELEASE SAVEPOINT {}").format(sp))
 
     def _execute(
-        self, cur, query, params=None, *, deadline: float | None = None
+        self,
+        cur,
+        query,
+        params=None,
+        *,
+        deadline: float | None = None,
+        single_statement: bool = False,
     ) -> None:
         if deadline is not None:
             timeout_ms = self._remaining_timeout_ms(deadline)
             cur.execute(
                 SQL("SET LOCAL statement_timeout = {}").format(Literal(timeout_ms))
             )
-        if params is None:
+        if single_statement:
+            # prepare=True sends the text through the extended protocol, where
+            # the SERVER refuses more than one command. A bare execute() without
+            # parameters uses the simple protocol, which runs all of them.
+            cur.execute(query, params, prepare=True)
+        elif params is None:
             cur.execute(query)
         else:
             cur.execute(query, params)
@@ -559,10 +624,11 @@ class DatabaseManager:
             raise ValueError("Empty query")
         if ";" in clean:
             raise ValueError("Multiple statements are not allowed")
+        with_identifiers = _strip_strings_and_comments(stripped, keep_identifiers=True)
 
         first_word = clean.split()[0].upper()
         if first_word == "EXPLAIN":
-            _validate_explain_body(clean)
+            _validate_explain_body(clean, with_identifiers)
         elif first_word not in _ALLOWED_SQL_PREFIXES:
             raise ValueError(
                 f"Only SELECT/WITH/EXPLAIN/SHOW queries allowed, got: {first_word}"
@@ -572,13 +638,15 @@ class DatabaseManager:
             # data-modifying CTEs (WITH x AS (DELETE ...) SELECT ...) and
             # dangerous functions even though the read-only transaction would
             # also stop the writes. Checked on the stripped form so string
-            # literals / quoted identifiers / comments cannot false-positive.
+            # literals / quoted identifiers / comments cannot false-positive;
+            # function names are matched with quoted identifiers kept, because
+            # quoting a name does not change which function is called.
             if _WRITE_RE.search(clean):
                 raise ValueError(
                     "Data-modifying statements are not allowed (if an "
                     'identifier shares a keyword name, double-quote it: "update")'
                 )
-            if _BLOCKED_FUNC_RE.search(clean):
+            if _BLOCKED_FUNC_RE.search(with_identifiers):
                 raise ValueError(
                     "Query uses a blocked function (filesystem/large-object/"
                     "dblink/set_config access is not allowed)"
@@ -595,7 +663,7 @@ class DatabaseManager:
         with self._connect(db) as conn:
             with conn.cursor() as cur:
                 deadline = self._new_deadline()
-                self._execute(cur, sql, deadline=deadline)
+                self._execute(cur, sql, deadline=deadline, single_statement=True)
 
                 if cur.description is None:
                     return QueryResult(columns=[], rows=[], row_count=0)
@@ -1553,6 +1621,7 @@ class DatabaseManager:
                     cur,
                     SQL("EXPLAIN (FORMAT JSON) ") + SQL(validated),
                     deadline=deadline,
+                    single_statement=True,
                 )
                 row = cur.fetchone()
 

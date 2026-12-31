@@ -1,3 +1,6 @@
+import os
+
+import psycopg
 import pytest
 from unittest.mock import patch, MagicMock
 from contextlib import contextmanager
@@ -1793,9 +1796,29 @@ class TestStripStringsAndComments:
         # Not a dollar quote, so a following keyword stays visible (conservative).
         assert "DELETE" in _strip_strings_and_comments("SELECT $notatag DELETE")
 
-    def test_unterminated_quotes_swallow_the_remainder(self):
-        for sql in ("SELECT 'oops", 'SELECT "oops', "SELECT $tag$ oops"):
-            assert _strip_strings_and_comments(sql).strip() == "SELECT"
+    def test_unterminated_constructs_are_refused(self):
+        # Swallowing the remainder would hide it from every later check.
+        for sql in ("SELECT 'oops", 'SELECT "oops', "SELECT $tag$ oops", "SELECT /* x"):
+            with pytest.raises(ValueError, match="Unterminated"):
+                _strip_strings_and_comments(sql)
+
+    def test_text_after_a_literal_stays_visible_where_postgres_sees_it(self):
+        for sql in (
+            r"SELECT E'\'' ; DELETE FROM t --'",
+            "SELECT 1 AS a$b$ ; DELETE FROM t -- $b$",
+            "SELECT 1 -- note\r; DELETE FROM t",
+            "SELECT 1 AS \u00e9$b$ ; DELETE FROM t -- $b$",
+        ):
+            assert "DELETE" in _strip_strings_and_comments(sql), sql
+
+    def test_backslash_is_literal_outside_escape_strings(self):
+        # name'...' is not an E-string: the e belongs to the identifier.
+        for sql in (r"SELECT '\' ; DELETE FROM t", r"SELECT date'\' ; DELETE FROM t"):
+            assert "DELETE" in _strip_strings_and_comments(sql), sql
+
+    def test_continued_escape_string_is_refused(self):
+        with pytest.raises(ValueError, match="continuation"):
+            _strip_strings_and_comments("SELECT E'a'\n'b\\' ; DELETE FROM t --'")
 
     def test_line_and_block_comments(self):
         assert _strip_strings_and_comments("SELECT 1 -- DELETE FROM users").strip() == (
@@ -2169,3 +2192,93 @@ class TestWideTableProfiling:
         assert "max_profile_rows" in message
         for alternative in ("sample", "trend", "query"):
             assert alternative in message
+
+
+class TestValidatorBypasses:
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            r"SELECT E'\'' ; COMMIT; DELETE FROM t --'",
+            "SELECT 1 AS a$b$ ; COMMIT; DELETE FROM t -- $b$",
+            "SELECT 1 -- x\r; COMMIT; DELETE FROM t",
+        ],
+    )
+    def test_hidden_second_statement_is_refused(self, sql):
+        with pytest.raises(ValueError, match="Multiple statements"):
+            DatabaseManager.validate_sql(sql)
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "\"pg_read_file\"('/etc/passwd')",
+            "pg_catalog.\"pg_read_file\" ('/etc/passwd')",
+            "pg_ls_logdir()",
+            "pg_ls_waldir()",
+            "lo_open(1, 262144)",
+            "loread(0, 10)",
+            "dblink_connect('c', 'dbname=x')",
+            "dblink_send_query('c', 'select 1')",
+            "query_to_xml('select 1', true, true, '')",
+            "ts_stat('select 1')",
+            "pg_terminate_backend(1)",
+        ],
+    )
+    @pytest.mark.parametrize("prefix", ["SELECT ", "EXPLAIN ANALYZE SELECT "])
+    def test_blocked_function_families(self, prefix, call):
+        with pytest.raises(ValueError, match="blocked function"):
+            DatabaseManager.validate_sql(prefix + call)
+
+    def test_unicode_quoted_identifier_is_refused(self):
+        with pytest.raises(ValueError, match="U&"):
+            DatabaseManager.validate_sql("SELECT U&\"pg\\005fread_file\"('/x')")
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT "update", "pg_read_file" FROM t',
+            "SELECT dblink_count, set_config_value, lo_id FROM t",
+            "SELECT pg_size_pretty(pg_database_size('x'))",
+            r"SELECT E'line\n' || 'it''s' FROM t",
+            "SELECT $q$ ; DELETE $q$",
+        ],
+    )
+    def test_ordinary_queries_still_pass(self, sql):
+        assert DatabaseManager.validate_sql(sql) == sql
+
+    def test_user_sql_uses_the_single_statement_protocol(self):
+        mgr = DatabaseManager.__new__(DatabaseManager)
+        cur = MagicMock()
+        mgr._execute(cur, "SELECT 1", single_statement=True)
+        assert cur.execute.call_args.kwargs == {"prepare": True}
+
+
+@pytest.mark.skipif(
+    not os.environ.get("DBECHO_TEST_DSN"), reason="needs DBECHO_TEST_DSN (scratch DB)"
+)
+class TestServerRefusesMultipleStatements:
+    """The guarantee must hold even when the validator is wrong."""
+
+    @pytest.fixture
+    def mgr(self):
+        dsn = os.environ["DBECHO_TEST_DSN"]
+        return DatabaseManager(Config(databases=[DatabaseConfig(name="t", url=dsn)]))
+
+    def test_batch_is_refused_and_writes_nothing(self, mgr, monkeypatch):
+        monkeypatch.setattr(DatabaseManager, "validate_sql", staticmethod(lambda s: s))
+        with pytest.raises(psycopg.Error, match="multiple commands"):
+            mgr.query(
+                "t", "SELECT 1; COMMIT; BEGIN READ WRITE; CREATE TABLE pwned(); COMMIT"
+            )
+        with pytest.raises(psycopg.Error, match="multiple commands"):
+            mgr.explain(
+                "t", "SELECT 1; COMMIT; BEGIN READ WRITE; CREATE TABLE pwned(); COMMIT"
+            )
+        assert mgr.query("t", "SELECT to_regclass('pwned')").rows == [[None]]
+
+    def test_every_allowed_statement_kind_still_works(self, mgr):
+        assert mgr.query("t", "SELECT 1").rows == [[1]]
+        assert mgr.query("t", "WITH a AS (SELECT 2 AS x) SELECT x FROM a").rows == [[2]]
+        assert mgr.query("t", "SHOW default_transaction_read_only").rows == [["on"]]
+        assert mgr.query("t", "EXPLAIN SELECT 1").row_count >= 1
+        assert mgr.explain("t", "SELECT 1")["node_type"] == "Result"
+        assert mgr.query("t", "SELECT '50%' LIKE '%0\\%'").rows == [[True]]
