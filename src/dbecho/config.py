@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:
+else:
     import tomli as tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -96,7 +97,7 @@ def _expand_env(value: str) -> str:
     return _ENV_VAR_RE.sub(_replace, value)
 
 
-def load_config(path: Path) -> Config:
+def load_config(path: Path, *, allow_env: bool = True) -> Config:
     text = path.read_text(encoding="utf-8")
     data = tomllib.loads(text)
 
@@ -130,7 +131,13 @@ def load_config(path: Path) -> Config:
         url = db_data["url"]
         if not isinstance(url, str) or not url.strip():
             raise ValueError(f"[databases.{name}].url must be a non-empty string")
-        url = _expand_env(url)
+        if allow_env:
+            url = _expand_env(url)
+        elif _ENV_VAR_RE.search(url):
+            raise ValueError(
+                "Environment variables (${VAR}) are disabled in an automatically "
+                "loaded ./dbecho.toml. Pass --config ./dbecho.toml if you trust it."
+            )
         if not url.strip():
             raise ValueError(
                 f"[databases.{name}].url is empty after environment variable expansion"
@@ -163,9 +170,9 @@ def load_config(path: Path) -> Config:
 
 def find_config() -> Path | None:
     candidates = [
-        Path.cwd() / "dbecho.toml",
         Path.home() / ".config" / "dbecho" / "config.toml",
         Path.home() / ".dbecho.toml",
+        Path.cwd() / "dbecho.toml",
     ]
     for p in candidates:
         if p.exists():

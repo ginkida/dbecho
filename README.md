@@ -138,7 +138,18 @@ max_profile_rows = 5000000  # refuse analyze/anomalies above this row count
 redact_sensitive = true   # redact password/token/secret-like columns in output
 ```
 
-Environment variables work with `${VAR}` syntax:
+An explicit `--config` always wins. Without it, dbecho uses the first file found.
+
+1. `~/.config/dbecho/config.toml`
+2. `~/.dbecho.toml`
+3. `./dbecho.toml` (current directory)
+
+dbecho prints the path to stderr when it discovers `./dbecho.toml` automatically.
+If a database URL in that file contains a `${VAR}` placeholder, startup fails
+before any environment expansion or database connection.
+
+Database URLs can use `${VAR}` in a per-user config or a file you select with
+`--config`. For a trusted project file, run `dbecho --config ./dbecho.toml`.
 
 ```toml
 [databases.production]
@@ -160,14 +171,16 @@ schema = "analytics"
 Verify the config and connectivity before wiring up your MCP client:
 
 ```bash
-dbecho --check     # validate config + ping every database
+dbecho --config ./dbecho.toml --check  # validate this file + ping every database
 dbecho --version   # print "dbecho <version>"
 dbecho --help      # usage and flags
 ```
 
 `--check` prints a `[OK]`/`[FAIL] <name>: …` line per database and exits 0 only
 when every database responds (non-zero otherwise), so it drops straight into a
-CI or healthcheck script.
+CI or healthcheck script. Both `--check` and `health` warn about `SUPERUSER`,
+`REPLICATION` and membership in `pg_read_server_files`, `pg_write_server_files`
+or `pg_execute_server_program`. A warning alone does not change the exit code.
 
 Exit codes: `0` success, `1` config or startup failure (also a failed `--check`),
 `2` usage error. Unrecognised arguments are rejected rather than ignored, so a
@@ -198,16 +211,15 @@ Add to `~/.claude.json`:
 {
   "mcpServers": {
     "dbecho": {
-      "command": "dbecho"
+      "command": "dbecho",
+      "args": ["--config", "~/.config/dbecho/config.toml"]
     }
   }
 }
 ```
 
-When no `--config` is passed, dbecho searches for config in:
-1. `./dbecho.toml` (current directory)
-2. `~/.config/dbecho/config.toml`
-3. `~/.dbecho.toml`
+Pin a trusted path in a global installation. A project file can still select
+a database and change settings if no per-user file exists.
 
 **Other MCP clients** (Cursor, Windsurf, etc.): use the same command/args in your client's MCP server configuration.
 
@@ -229,18 +241,18 @@ The agent picks the right tools automatically. You don't need to know the tool n
 
 dbecho is designed to be safe to point at any database, including production:
 
-- **Read-only connections.** Every connection sets `default_transaction_read_only=on` at the PostgreSQL level. Even if someone crafts malicious SQL, the database rejects writes.
-- **Query whitelist.** Only `SELECT`, `WITH`, `EXPLAIN`, and `SHOW` statements are allowed — and the validator independently rejects data-modifying CTEs (`WITH x AS (DELETE ...) SELECT ...`), `SELECT INTO`, and `EXPLAIN ANALYZE` over write statements, so it doesn't rely on the read-only connection alone.
-- **Blocked functions.** Filesystem, large-object, `dblink`, and `set_config` functions are rejected even though the transaction is read-only — they are exfiltration/escape vectors.
+- **Read-only connections.** Every connection sets `default_transaction_read_only=on`, and your SQL is sent through PostgreSQL's extended protocol, where the server itself refuses more than one statement per call — so a query cannot switch the transaction back to read-write and then write. This is a session default, not a privilege: use a `SELECT`-only role (below) for anything that matters.
+- **Query whitelist.** Only `SELECT`, `WITH`, `EXPLAIN`, and `SHOW` statements are allowed. Every `EXPLAIN` body must start with `SELECT`, `WITH` or `SHOW` and passes the same checks for writes and blocked functions, including plain plans and quoted options. The validator rejects data-modifying CTEs and `SELECT INTO`.
+- **Blocked functions.** dbecho rejects known filesystem, large-object, `dblink`, `set_config`, server-signalling and dynamic SQL calls, including quoted names. The list covers replication slot changes, consuming logical changes, WAL replay controls, backup controls and statistics resets. Peeking at logical changes remains allowed. The list cannot cover every extension or user-defined function.
 - **SQL injection prevention.** All table/column identifiers use `psycopg.sql.Identifier()` parameterization. User input is validated against `^[a-zA-Z_][a-zA-Z0-9_]*\Z` (`\Z`, not `$`, so a trailing newline can't sneak past). The one identifier-shaped value placed outside `Identifier()` is the per-database `schema` config option — it is embedded in the connection's `search_path` — and it is validated against the same shape (lowercase-only) at config load, before any connection exists.
 - **Query timeout.** Default 30 seconds, enforced as one shared budget across multi-query tools via `statement_timeout`, with session-level timeout backstops on every connection.
-- **Row limit.** Default 500 rows per query. Prevents the agent from pulling entire tables into context. Full-table profiling (`analyze`/`anomalies`) additionally refuses tables above `max_profile_rows` — exact stats over 50M rows cannot be made cheap, so that one is a refusal, and the message names the setting that raises it.
+- **Result limits.** `query` and `compare` stream the original SQL and return up to `row_limit` rows (default 500) and 16 MiB of field data per database page. The client skips `offset` rows and reads one extra row to detect truncation. Large offsets still transfer data. Use `query` with a stable `ORDER BY` and advance `offset` by the number of rows returned. The driver receives each row before checking its size. If the first row alone exceeds the byte limit, select fewer columns or shorter values. Full-table profiling (`analyze`/`anomalies`) refuses tables above `max_profile_rows`.
 - **Column cap.** `analyze`/`anomalies` probe at most 80 columns (each costs its own queries). A wider table is profiled partially rather than refused, and the result always states how many columns were skipped and names them — a partial profile that looks complete would be worse than an error.
-- **Sensitive-column redaction.** Values of columns that look like secrets (`password`, `token`, `api_key`, `secret`, ...) are replaced with `<redacted>` in `query`/`sample`/`analyze` output (default on; `redact_sensitive = false` to disable). This is name-based harm reduction, **not** a hermetic control — `query` is an open read channel by design.
+- **Sensitive-column redaction.** By default, names such as `password`, `api_key`, `accessToken` and `clientSecret` trigger redaction in `query`, `compare`, `sample` and `analyze`. Values are masked as `<redacted>`. Profiles omit sensitive ranges and averages. `anomalies` omits sensitive outlier thresholds. `trend` refuses a sensitive `value_column` and still supports counts. Metrics such as `tokenUsage`, `costPerToken`, `tokenCount7d` and their snake_case forms stay visible. Set `redact_sensitive = false` to disable this name-based check. Aliases and expressions can hide the original column name.
 - **Sanitized errors.** Connection failures are reported to the agent as coarse categories (`authentication failed`, `connection refused`, ...); full details go to the server log only, so hostnames/usernames never leak into the conversation.
 - **Local only.** No network calls, no telemetry, no cloud. Data stays on your machine.
 
-For production databases, the strongest setup is still a **least-privilege role**: a PostgreSQL user with `SELECT` only on the tables/views you want exposed. dbecho's layers protect against accidents and prompt-injected agents; the database's own grants are the final word.
+For production databases, connect with a **least-privilege role**, never a superuser: a PostgreSQL user with `SELECT` only on the tables/views you want exposed. dbecho's layers protect against accidents and prompt-injected agents; the database's own grants are the final word.
 
 ## Architecture
 
@@ -262,14 +274,15 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-Tests are fully mocked, no PostgreSQL instance needed. CI runs on Python 3.10-3.13.
+The default tests use mocks. Set `DBECHO_TEST_DSN` to a disposable PostgreSQL
+database to include the server-side statement and paging tests. CI runs on Python 3.10-3.13.
 
 ```bash
 coverage run --branch -m pytest -q
 coverage report --show-missing --include='src/*'
 ```
 
-Because the suite never touches a server, catalog-level SQL (partition trees,
+Other catalog-level SQL (partition trees,
 `pg_stat_user_tables` joins, index introspection) should be checked by hand
 against a throwaway instance before it lands — e.g.
 `docker run --rm -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 55434:5432 postgres:16`,

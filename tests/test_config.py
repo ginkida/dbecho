@@ -438,8 +438,7 @@ redact_sensitive = 1
 
 
 # --------------------------------------------------------------------------
-# find_config: the documented search order (README/CLAUDE.md) — CWD first,
-# then ~/.config/dbecho/config.toml, then ~/.dbecho.toml.
+# find_config: both per-user locations take precedence over the working directory.
 # --------------------------------------------------------------------------
 
 
@@ -448,15 +447,22 @@ def _isolate(monkeypatch, cwd, home):
     monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
 
 
-def test_find_config_prefers_cwd(tmp_path, monkeypatch):
+def test_find_config_uses_cwd_as_last_resort(tmp_path, monkeypatch):
     cwd, home = tmp_path / "proj", tmp_path / "home"
     (cwd).mkdir()
     (home / ".config" / "dbecho").mkdir(parents=True)
     local = cwd / "dbecho.toml"
     local.write_text("")
-    (home / ".config" / "dbecho" / "config.toml").write_text("")
+    xdg = home / ".config" / "dbecho" / "config.toml"
+    xdg.write_text("")
+    dotfile = home / ".dbecho.toml"
+    dotfile.write_text("")
     _isolate(monkeypatch, cwd, home)
 
+    assert find_config() == xdg
+    xdg.unlink()
+    assert find_config() == dotfile
+    dotfile.unlink()
     assert find_config() == local
 
 

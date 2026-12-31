@@ -59,16 +59,22 @@ def _get_manager() -> DatabaseManager:
                 config_path = Path(sys.argv[i + 1]).expanduser()
                 break
 
+    explicit = config_path is not None
     if config_path is None:
         config_path = find_config()
 
     if config_path is None or not config_path.exists():
         raise FileNotFoundError(
-            "Config not found. Create dbecho.toml in current dir, "
-            "~/.config/dbecho/config.toml, or pass --config=<path>"
+            "Config not found. Pass --config=<path> or create "
+            "~/.config/dbecho/config.toml, ~/.dbecho.toml or ./dbecho.toml"
         )
 
-    config = load_config(config_path)
+    # Only the working-directory fallback has this filename. Check the
+    # discovery path before following symlinks, without needing cwd for --config.
+    local = not explicit and config_path.name == "dbecho.toml"
+    if local:
+        print(f"dbecho: using {config_path}", file=sys.stderr)
+    config = load_config(config_path, allow_env=not local)
     _manager = DatabaseManager(config)
     return _manager
 
@@ -181,18 +187,22 @@ def list_databases() -> str:
     return "\n".join(lines) if lines else "No databases configured."
 
 
+def _health_line(name: str, info: dict) -> str:
+    if info["status"] != "ok":
+        return f"[FAIL] {name}: {info['error']}"
+    line = f"[OK] {name}: {info['version']} | {info['size']}"
+    if info.get("warning"):
+        line += f" | WARNING: {info['warning']}"
+    return line
+
+
 @mcp.tool()
 def health() -> str:
-    """Check connectivity and basic info for all configured databases."""
+    """Check connectivity, database info and elevated role privileges."""
     mgr = _get_manager()
-    lines = []
-    for name in mgr.database_names:
-        info = mgr.check_connection(name)
-        if info["status"] == "ok":
-            lines.append(f"[OK] {name}: {info['version']} | {info['size']}")
-        else:
-            lines.append(f"[FAIL] {name}: {info['error']}")
-    return "\n".join(lines)
+    return "\n".join(
+        _health_line(name, mgr.check_connection(name)) for name in mgr.database_names
+    )
 
 
 @mcp.tool()
@@ -247,7 +257,8 @@ def schema(database: str) -> str:
 def query(database: str, sql: str, offset: int = 0, format: str = "table") -> str:
     """Execute a read-only SQL query on a database and return the results.
 
-    Only SELECT, WITH, EXPLAIN, and SHOW queries are allowed.
+    Only SELECT, WITH, EXPLAIN, and SHOW queries are allowed. Each page is
+    limited by row_limit and 16 MiB of field data.
 
     Args:
         database: Name of the database from config.
@@ -430,6 +441,7 @@ def explain(database: str, sql: str) -> str:
 def analyze(database: str, table: str) -> str:
     """Profile a table: row count, column types, null percentages, distinct values, min/max/avg for numeric columns, top values for low-cardinality text columns.
 
+    Sensitive columns omit ranges and averages when redaction is enabled.
     At most 80 columns are profiled; a wider table returns a partial profile
     that names the omitted columns. Tables above the configured
     max_profile_rows are refused — use sample, trend or query instead.
@@ -508,27 +520,21 @@ def compare(sql: str, databases: list[str] | None = None) -> str:
     all_names = list(dict.fromkeys(databases or mgr.database_names))
     db_names = all_names[:_MAX_COMPARE_DBS]
 
-    results = {}
+    # Render each page immediately instead of retaining every database's rows.
+    lines = []
     for name in db_names:
+        lines.append(f"## {name}")
         try:
             result = mgr.query(name, sql)
-            results[name] = result
-        except ValueError as e:
-            results[name] = str(e)
-        except TimeoutError as e:
-            results[name] = str(e)
+        except (ValueError, TimeoutError) as e:
+            lines.append(f"Error: {e}")
         except Exception:
             logger.exception("Compare query failed on %s", name)
-            results[name] = "unexpected failure (check server logs)"
-
-    lines = []
-    for name, result in results.items():
-        lines.append(f"## {name}")
-        if isinstance(result, str):
-            lines.append(f"Error: {result}")
+            lines.append("Error: unexpected failure (check server logs)")
         else:
             lines.append(_format_table(result.columns, result.rows))
-            lines.append(f"({result.row_count} rows)")
+            prefix = "truncated to " if result.truncated else ""
+            lines.append(f"({prefix}{result.row_count} rows)")
         lines.append("")
 
     if len(all_names) > _MAX_COMPARE_DBS:
@@ -593,7 +599,8 @@ def trend(
         database: Name of the database from config.
         table: Name of the table.
         date_column: Name of the date/timestamp column to group by.
-        value_column: Optional numeric column to aggregate (avg, sum). If omitted, shows counts only.
+        value_column: Optional numeric column to aggregate (avg, sum). Omit for
+            counts only. Sensitive columns are refused when redaction is enabled.
         period: Grouping period: day, week, month, quarter, year. Default: month.
         format: "table" (default, ASCII table) or "json" ({columns, rows,
             row_count, truncated}).
@@ -856,8 +863,9 @@ Usage:
 
 Options:
   --config <path>            path to dbecho.toml (also accepts --config=<path>).
-                             When omitted, dbecho looks for ./dbecho.toml, then
-                             ~/.config/dbecho/config.toml, then ~/.dbecho.toml."""
+                             Searches ~/.config/dbecho/config.toml, then
+                             ~/.dbecho.toml, then ./dbecho.toml. The last
+                             requires --config to expand ${VAR} in URLs."""
 
 _KNOWN_FLAGS = frozenset({"--version", "--check", "--help", "-h"})
 
@@ -931,11 +939,9 @@ def main():
         all_ok = True
         for name in mgr.database_names:
             info = mgr.check_connection(name)
-            if info["status"] == "ok":
-                print(f"[OK] {name}: {info['version']} | {info['size']}")
-            else:
+            print(_health_line(name, info))
+            if info["status"] != "ok":
                 all_ok = False
-                print(f"[FAIL] {name}: {info['error']}")
         raise SystemExit(0 if all_ok else 1)
 
     mcp.run()

@@ -191,6 +191,17 @@ class TestSampleTool:
 
 
 class TestCompareTool:
+    def test_explain_options_do_not_hide_blocked_calls(self, mock_manager):
+        result = server.compare('EXPLAIN ("analyze") SELECT "pg_read_file"(NULL)')
+        assert "blocked function" in result
+        mock_manager.query.assert_not_called()
+
+    def test_reports_truncated_pages(self, mock_manager):
+        mock_manager.query.return_value = QueryResult(
+            columns=["id"], rows=[[1]], row_count=1, truncated=True
+        )
+        assert "truncated to 1" in server.compare("SELECT id FROM t", ["db"])
+
     def test_duplicate_databases_deduped(self, mock_manager):
         mock_manager.query.return_value = QueryResult(
             columns=["n"], rows=[[1]], row_count=1
@@ -215,6 +226,24 @@ class TestCompareTool:
 
 
 class TestHealthTool:
+    def test_privilege_warning_in_health_and_check(
+        self, mock_manager, monkeypatch, capsys
+    ):
+        mock_manager.database_names = ["db"]
+        mock_manager.check_connection.return_value = {
+            "status": "ok",
+            "version": "PostgreSQL 16",
+            "size": "7 MB",
+            "warning": "Role has REPLICATION",
+        }
+        line = server.health()
+        assert "[OK] db" in line and "WARNING" in line and "REPLICATION" in line
+        monkeypatch.setattr(sys, "argv", ["dbecho", "--check"])
+        with pytest.raises(SystemExit) as exc:
+            server.main()
+        assert exc.value.code == 0
+        assert capsys.readouterr().out.strip() == line
+
     def test_error_category_shown(self, mock_manager):
         mock_manager.database_names = ["prod"]
         mock_manager.check_connection.return_value = {
@@ -944,6 +973,75 @@ class TestPrompts:
 
 
 class TestConfigArgResolution:
+    def test_absolute_config_with_removed_working_directory(
+        self, tmp_path, monkeypatch
+    ):
+        config = tmp_path / "dbecho.toml"
+        config.write_text('[databases.db]\nurl = "postgres://localhost/db"')
+        monkeypatch.setattr(server, "_manager", None)
+        monkeypatch.setattr(sys, "argv", ["dbecho", "--config", str(config)])
+        with monkeypatch.context() as cwd:
+            cwd.setattr(server.Path, "cwd", MagicMock(side_effect=FileNotFoundError))
+            assert server.list_databases() == "- db"
+
+    @pytest.fixture
+    def local_config(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("TEST_DB", "scratch")
+        monkeypatch.setattr(server, "_manager", None)
+        monkeypatch.setattr(sys, "argv", ["dbecho"])
+        path = tmp_path / "dbecho.toml"
+        path.write_text('[databases.local]\nurl = "postgres://localhost/${ TEST_DB }"')
+        return path
+
+    def test_implicit_local_env_fails_at_startup(
+        self, local_config, monkeypatch, capsys
+    ):
+        run = MagicMock()
+        monkeypatch.setattr(server.mcp, "run", run)
+        with pytest.raises(SystemExit) as exc:
+            server.main()
+        assert exc.value.code == 1
+        run.assert_not_called()
+        assert server._manager is None
+        captured = capsys.readouterr()
+        assert "--config" in captured.err and "scratch" not in captured.err
+        assert captured.out == ""
+
+    def test_local_symlink_does_not_allow_expansion(self, local_config, monkeypatch):
+        target = local_config.rename(local_config.parent / "other.toml")
+        local_config.symlink_to(target)
+        expand = MagicMock()
+        monkeypatch.setattr("dbecho.config._expand_env", expand)
+        with pytest.raises(ValueError, match="--config"):
+            server._get_manager()
+        expand.assert_not_called()
+
+    def test_plain_local_config_announced_once_on_stderr(self, local_config, capsys):
+        local_config.write_text('[databases.local]\nurl = "postgres://localhost/db"')
+        assert server.list_databases() == "- local"
+        assert server.list_databases() == "- local"
+        captured = capsys.readouterr()
+        assert captured.err.count(str(local_config)) == 1
+        assert captured.out == ""
+
+    def test_user_config_wins_and_expands_env(self, local_config):
+        user = local_config.parent / ".dbecho.toml"
+        user.write_text('[databases.user]\nurl = "postgres://localhost/${TEST_DB}"')
+        assert server.list_databases() == "- user"
+        assert server._get_manager().get_database("user").url.endswith("/scratch")
+
+    @pytest.mark.parametrize(
+        "args", [["--config", "dbecho.toml"], ["--config=./dbecho.toml"]]
+    )
+    def test_explicit_local_config_wins_and_expands_env(
+        self, local_config, monkeypatch, args
+    ):
+        (local_config.parent / ".dbecho.toml").write_text("bad config")
+        monkeypatch.setattr(sys, "argv", ["dbecho", *args])
+        assert server._get_manager().get_database("local").url.endswith("/scratch")
+
     def test_space_separated_config_flag_is_honoured(self, monkeypatch, tmp_path):
         cfg = tmp_path / "custom.toml"
         cfg.write_text(

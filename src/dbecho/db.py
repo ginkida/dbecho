@@ -4,7 +4,7 @@ import logging
 import math
 import re
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Generator
 
@@ -64,14 +64,15 @@ _MAX_SCHEMA_TABLES = 5000  # cap materialized table metadata to bound memory
 _MAX_FK_ROWS = 10000  # cap relationship/index result sets
 _MAX_FIND_RESULTS = 100  # cap name-search matches per kind per database
 _MAX_FIND_PATTERN_LEN = 200
+_MAX_QUERY_BYTES = 16 * 1024 * 1024  # raw field bytes per page
 
 # Data-modifying keywords. The read-only connection is the real write barrier,
 # but a first-keyword whitelist alone lets data-modifying CTEs
 # (WITH x AS (DELETE ... RETURNING *) SELECT ...) and EXPLAIN ANALYZE write
 # bodies through. This regex makes the validator independently sufficient so the
-# whitelist is not wholly reliant on the GUC. Applied only to *executing* paths
-# over comment/string-stripped SQL; \b + prior stripping avoid false positives
-# (update_time, created_at, 'DELETE' literal all pass).
+# whitelist is not wholly reliant on the GUC. Applied to all query bodies
+# over comment/string-stripped SQL. PostgreSQL allows $ within identifiers
+# such as last$update, so a regex word boundary alone is too broad.
 # INTO is included because in a SELECT body it only occurs in SELECT ... INTO
 # <new table> (a write); INSERT INTO is already caught by INSERT.
 # COPY/MERGE are deliberately absent: both are legal unquoted column names
@@ -79,27 +80,51 @@ _MAX_FIND_PATTERN_LEN = 200
 # inside a SELECT/WITH body — COPY is only valid as a first keyword (already
 # whitelisted away) and a data-modifying MERGE always requires INTO.
 _WRITE_RE = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|INTO)\b",
+    r"(?<![\w$])(INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|INTO)(?![\w$])",
+    re.IGNORECASE,
+)
+_WRITE_HINT = ' (if an identifier shares a keyword name, double-quote it: "update")'
+
+# Functions that read/write the server filesystem, manipulate large objects,
+# reach other databases, flip GUCs, signal the server, or run SQL handed to them
+# as a string (which no text-level check can see into). Even under a read-only
+# transaction these are exfiltration / escape vectors. Match specific names
+# where the same family has read-only calls (e.g. peeking at a logical slot).
+# The trailing "(" lets bare column names pass. Matched against
+# _strip_strings_and_comments(..., keep_identifiers=True): to PostgreSQL
+# "pg_read_file"(...) is the same call as pg_read_file(...).
+_BLOCKED_FUNC_RE = re.compile(
+    r"(?<![\w$])("
+    r"pg_read_\w+|pg_ls_\w+|pg_stat_file|pg_logdir_ls|"
+    r"pg_file_(?:write|sync|rename|unlink|read|length)|pg_logfile_rotate|"
+    r"pg_drop_replication_slot|pg_(?:create|copy)_(?:logical|physical)_replication_slot|"
+    r"pg_sync_replication_slots|pg_replication_slot_advance|"
+    r"pg_replication_origin_(?:create|drop|advance|(?:session|xact)_(?:setup|reset))|"
+    r"pg_logical_emit_message|pg_logical_slot_get_(?:binary_)?changes|"
+    r"pg_wal_replay_(?:pause|resume)|pg_backup_(?:start|stop)|pg_(?:start|stop)_backup|"
+    r"pg_stat_reset(?:_shared|_single_(?:table|function)_counters|_slru|"
+    r"_replication_slot|_subscription_stats|_backend_stats)?|"
+    r"lo_\w+|loread|lowrite|"
+    r"dblink\w*|"
+    r"set_config|"
+    r"query_to_xml\w*|cursor_to_xml\w*|ts_stat|ts_rewrite|crosstab\w*|connectby|"
+    r"pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|"
+    r"pg_promote|pg_switch_wal|pg_create_restore_point"
+    r")\s*\(",
     re.IGNORECASE,
 )
 
-# Functions that read/write the server filesystem, manipulate large objects,
-# reach other databases, or flip GUCs. Even under a read-only transaction these
-# are exfiltration / escape vectors, so block them as defense-in-depth. The
-# trailing "(" requires an actual call, so a column merely *named* set_config
-# or dblink still passes; \b + string/identifier stripping keep prefixed names
-# (dblink_count, set_config_value) safe too.
-_BLOCKED_FUNC_RE = re.compile(
-    r"\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|lo_import|"
-    r"lo_export|lo_put|lo_get|lo_from_bytea|dblink|dblink_exec|set_config)\s*\(",
-    re.IGNORECASE,
-)
+# An E'...' literal continued on a later line ('a' <newline> 'b') stays in
+# backslash-escape mode in PostgreSQL. Nobody writes that by hand, so it is
+# refused instead of modelled.
+_STRING_CONTINUATION_RE = re.compile(r"(?:\s|--[^\r\n]*)*'")
 
 # Metadata ABOUT a secret is not the secret: token_count, password_changed_at,
 # otp_enabled, has_password are legitimate analytics columns (counts, flags,
 # timestamps) and must not be blanked. Checked before the sensitivity match.
 _NONSECRET_AFFIX_RE = re.compile(
     r"^(?:has|is|num)_"
+    r"|^(?:token_usage|cost_per_token|token_count_?\d+d)$"
     r"|_(?:count|at|on|date|time|enabled|disabled|required|verified|type|id|"
     r"len|length|changed|reset|expires|expiry|used|sent|attempts)$"
 )
@@ -144,12 +169,17 @@ _REDACTED = "<redacted>"
 
 def _is_sensitive_column(name: str) -> bool:
     """True if a column name looks like it holds a secret or sensitive PII."""
+    # Split accessToken and APIKey before checking metadata like tokenCount.
+    # Keep the original spelling too, for mixed-case forms such as PassWord.
+    words = re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name
+    ).lower()
     lower = name.lower()
-    if _NONSECRET_AFFIX_RE.search(lower):
+    if _NONSECRET_AFFIX_RE.search(words) or _NONSECRET_AFFIX_RE.search(lower):
         return False
-    if any(s in lower for s in _SENSITIVE_SUBSTRINGS):
+    if any(s in lower or s in words for s in _SENSITIVE_SUBSTRINGS):
         return True
-    parts = re.split(r"[^a-z0-9]+", lower)
+    parts = re.split(r"[^a-z0-9]+", lower + "_" + words)
     return any(p in _SENSITIVE_PARTS for p in parts)
 
 
@@ -195,98 +225,134 @@ def _safe_conn_error(exc: Exception) -> str:
     return "connection error"
 
 
-def _strip_strings_and_comments(sql: str) -> str:
+def _is_ident_char(c: str) -> bool:
+    """True for characters PostgreSQL accepts inside an unquoted identifier."""
+    return c in "_$" or (c.isascii() and c.isalnum()) or ord(c) >= 0x80
+
+
+def _strip_strings_and_comments(sql: str, *, keep_identifiers: bool = False) -> str:
     """Replace SQL string literals, quoted identifiers, and comments with
     single spaces so structural checks don't trip on their content.
 
-    Handles: single-quoted strings (with '' escape), double-quoted identifiers
-    (with "" escape), dollar-quoted strings ($tag$...$tag$), line comments
-    (-- to end of line), block comments (/* ... */, nested).
+    Handles: single-quoted strings (with '' escape), E'...' strings (which also
+    take backslash escapes), double-quoted identifiers (with "" escape),
+    dollar-quoted strings ($tag$...$tag$), line comments (-- to end of line),
+    block comments (/* ... */, nested).
+
+    Every check downstream is only as good as this function agreeing with the
+    server about where a literal ends: text wrongly taken for a literal is text
+    nobody checks. So anything unterminated, or too unusual to be worth
+    modelling, raises ValueError instead of being guessed at.
+
+    With ``keep_identifiers`` a quoted identifier is replaced by its content, so
+    a quoted function name can still be recognised.
     """
     out: list[str] = []
     i = 0
     n = len(sql)
     while i < n:
         c = sql[i]
-        if c == "-" and i + 1 < n and sql[i + 1] == "-":
-            while i < n and sql[i] != "\n":
+        prev_ident = i > 0 and _is_ident_char(sql[i - 1])
+        if sql.startswith("--", i):
+            # PostgreSQL ends a line comment at \r as well as at \n.
+            while i < n and sql[i] not in "\r\n":
                 i += 1
             out.append(" ")
             continue
-        if c == "/" and i + 1 < n and sql[i + 1] == "*":
+        if sql.startswith("/*", i):
             depth = 1
             i += 2
-            while i + 1 < n and depth > 0:
-                if sql[i] == "/" and sql[i + 1] == "*":
+            while i < n and depth > 0:
+                if sql.startswith("/*", i):
                     depth += 1
                     i += 2
-                elif sql[i] == "*" and sql[i + 1] == "/":
+                elif sql.startswith("*/", i):
                     depth -= 1
                     i += 2
                 else:
                     i += 1
+            if depth:
+                raise ValueError("Unterminated comment")
             out.append(" ")
             continue
         if c == "'":
+            # E'...' only when the E is a token of its own, not the tail of a name.
+            escapes = (
+                i > 0
+                and sql[i - 1] in "eE"
+                and not (i > 1 and _is_ident_char(sql[i - 2]))
+            )
             i += 1
+            closed = False
             while i < n:
+                if escapes and sql[i] == "\\":
+                    i += 2
+                    continue
                 if sql[i] == "'":
                     if i + 1 < n and sql[i + 1] == "'":
                         i += 2
                         continue
                     i += 1
+                    closed = True
                     break
                 i += 1
+            if not closed:
+                raise ValueError("Unterminated string literal")
+            if escapes and _STRING_CONTINUATION_RE.match(sql, i):
+                raise ValueError("Multi-line continuation of E'...' is not supported")
             out.append(" ")
             continue
         if c == '"':
+            if keep_identifiers and re.search(r"(?<![\w$])[uU]&\Z", sql[:i]):
+                raise ValueError('U&"..." identifiers are not supported')
             i += 1
+            start = i
+            closed = False
             while i < n:
                 if sql[i] == '"':
                     if i + 1 < n and sql[i + 1] == '"':
                         i += 2
                         continue
-                    i += 1
+                    closed = True
                     break
                 i += 1
-            out.append(" ")
+            if not closed:
+                raise ValueError("Unterminated quoted identifier")
+            out.append(f" {sql[start:i]}" if keep_identifiers else " ")
+            i += 1
             continue
-        if c == "$":
+        # "$" is legal inside an identifier (a$b$), where it opens nothing.
+        if c == "$" and not prev_ident:
             j = i + 1
             # $1, $2... are positional parameters in PostgreSQL, not dollar-quote
-            # tags (tags cannot start with a digit). Treating them as quotes
-            # would diverge from the server's parsing.
-            if j < n and sql[j].isdigit():
-                out.append(c)
-                i += 1
-                continue
-            while j < n and (sql[j] == "_" or sql[j].isalnum()):
-                j += 1
-            if j < n and sql[j] == "$":
-                tag = sql[i : j + 1]
-                k = j + 1
-                while k < n:
-                    if sql[k : k + len(tag)] == tag:
-                        k += len(tag)
-                        break
-                    k += 1
-                i = k
-                out.append(" ")
-                continue
+            # tags (tags cannot start with an ASCII digit). Treating them as
+            # quotes would diverge from the server's parsing.
+            if not (j < n and sql[j] in "0123456789"):
+                while j < n and sql[j] != "$" and _is_ident_char(sql[j]):
+                    j += 1
+                if j < n and sql[j] == "$":
+                    tag = sql[i : j + 1]
+                    end = sql.find(tag, j + 1)
+                    if end < 0:
+                        raise ValueError("Unterminated dollar-quoted string")
+                    i = end + len(tag)
+                    out.append(" ")
+                    continue
         out.append(c)
         i += 1
     return "".join(out)
 
 
 def _validate_explain_body(clean: str) -> None:
-    """Enforce: the body of EXPLAIN ANALYZE must be SELECT/WITH/SHOW.
+    """Check every EXPLAIN body. Quoted option names disappear from clean."""
 
-    Handles both `EXPLAIN ANALYZE body` and `EXPLAIN (ANALYZE, ...) body`.
-    Plain EXPLAIN (no ANALYZE) isn't checked — it only plans, doesn't execute.
-    """
+    def starts_with_query(text: str) -> bool:
+        # EXPLAIN (SELECT ...) has a parenthesized body, no option list.
+        word = re.match(r"[\s(]*([\w$]+)", text)
+        return word is not None and word[1].upper() in _ALLOWED_SQL_PREFIXES
+
     rest = clean[len("EXPLAIN") :].lstrip()
-    has_analyze = False
-    if rest.startswith("("):
+    if rest.startswith("(") and not starts_with_query(rest):
         depth = 1
         j = 1
         while j < len(rest) and depth > 0:
@@ -295,30 +361,19 @@ def _validate_explain_body(clean: str) -> None:
             elif rest[j] == ")":
                 depth -= 1
             j += 1
-        opts = rest[1 : j - 1] if j > 1 else ""
-        if re.search(r"\bANALY[SZ]E\b", opts, re.IGNORECASE):
-            has_analyze = True
         rest = rest[j:].lstrip()
-    tokens = rest.split(None, 1)
-    if tokens and tokens[0].upper() in ("ANALYZE", "ANALYSE"):
-        has_analyze = True
-        rest = tokens[1] if len(tokens) > 1 else ""
-    if has_analyze:
-        body_word = rest.split(None, 1)[0].upper() if rest else ""
-        if body_word and body_word not in ("SELECT", "WITH", "SHOW"):
-            raise ValueError("EXPLAIN ANALYZE is only allowed with SELECT queries")
-        # EXPLAIN ANALYZE executes the body, so a data-modifying CTE inside it
-        # would actually run — apply the same write/function checks as the
-        # directly-executed paths. Plain EXPLAIN only plans, so it is exempt.
-        if _WRITE_RE.search(rest):
-            raise ValueError(
-                "EXPLAIN ANALYZE with data-modifying statements is not allowed"
-            )
-        if _BLOCKED_FUNC_RE.search(rest):
-            raise ValueError(
-                "Query uses a blocked function (filesystem/large-object/dblink/"
-                "set_config access is not allowed)"
-            )
+    else:
+        # The original non-parenthesized syntax is [ANALYZE] [VERBOSE].
+        rest = re.sub(r"^(?:ANALY[SZ]E\b\s*)?(?:VERBOSE\b\s*)?", "", rest, flags=re.I)
+
+    if not starts_with_query(rest):
+        raise ValueError(
+            "EXPLAIN and EXPLAIN ANALYZE are only allowed with SELECT, WITH or SHOW"
+        )
+    if _WRITE_RE.search(rest):
+        raise ValueError(
+            "EXPLAIN with data-modifying statements is not allowed" + _WRITE_HINT
+        )
 
 
 def _escape_like(pattern: str) -> str:
@@ -407,14 +462,19 @@ class DatabaseManager:
     def _connect(self, db: DatabaseConfig) -> Generator[psycopg.Connection, None, None]:
         # default_transaction_read_only is the load-bearing write barrier (the
         # SQL whitelist is defense-in-depth on top). The read-only guarantee
-        # also depends on the ";"-ban: with one statement per connection, a
-        # SET TRANSACTION READ WRITE can never be batched with a write.
+        # only holds while user SQL is one statement per connection, or a
+        # SET TRANSACTION READ WRITE could be batched with a write. Prepared
+        # execution and stream() both use the extended protocol, so the server
+        # enforces this independently of validate_sql's ";" ban.
+        # standard_conforming_strings is pinned because the validator's idea of
+        # where a plain '...' literal ends depends on it.
         # Session-level statement_timeout / idle_in_transaction timeouts are
         # backstops in case any future code path runs without a deadline; the
         # per-query SET LOCAL still tightens statement_timeout per call.
         timeout_ms = self._settings.query_timeout * 1000
         options = (
             f"-c default_transaction_read_only=on"
+            f" -c standard_conforming_strings=on"
             f" -c statement_timeout={timeout_ms}"
             f" -c idle_in_transaction_session_timeout={max(timeout_ms, 30000)}"
         )
@@ -475,15 +535,27 @@ class DatabaseManager:
         else:
             cur.execute(SQL("RELEASE SAVEPOINT {}").format(sp))
 
+    def _set_timeout(self, cur, deadline: float) -> None:
+        timeout_ms = self._remaining_timeout_ms(deadline)
+        cur.execute(SQL("SET LOCAL statement_timeout = {}").format(Literal(timeout_ms)))
+
     def _execute(
-        self, cur, query, params=None, *, deadline: float | None = None
+        self,
+        cur,
+        query,
+        params=None,
+        *,
+        deadline: float | None = None,
+        single_statement: bool = False,
     ) -> None:
         if deadline is not None:
-            timeout_ms = self._remaining_timeout_ms(deadline)
-            cur.execute(
-                SQL("SET LOCAL statement_timeout = {}").format(Literal(timeout_ms))
-            )
-        if params is None:
+            self._set_timeout(cur, deadline)
+        if single_statement:
+            # prepare=True sends the text through the extended protocol, where
+            # the SERVER refuses more than one command. A bare execute() without
+            # parameters uses the simple protocol, which runs all of them.
+            cur.execute(query, params, prepare=True)
+        elif params is None:
             cur.execute(query)
         else:
             cur.execute(query, params)
@@ -519,7 +591,9 @@ class DatabaseManager:
                         "SELECT version(), current_database()",
                         deadline=deadline,
                     )
-                    version, db_name = cur.fetchone()
+                    row = cur.fetchone()
+                    assert row is not None
+                    version, db_name = row
 
                     size = "unknown"
                     try:
@@ -528,16 +602,44 @@ class DatabaseManager:
                             "SELECT pg_size_pretty(pg_database_size(current_database()))",
                             deadline=deadline,
                         )
-                        size = cur.fetchone()[0]
+                        row = cur.fetchone()
+                        if row:
+                            size = row[0]
                     except Exception:
                         conn.rollback()
 
-                    return {
+                    info = {
                         "status": "ok",
                         "version": version.split(",")[0],
                         "database": db_name,
                         "size": size,
                     }
+                    # Restricted catalog access should not fail a connectivity check.
+                    try:
+                        self._execute(
+                            cur,
+                            """
+                            SELECT concat_ws(', ',
+                                CASE WHEN rolsuper THEN 'SUPERUSER' END,
+                                CASE WHEN rolreplication THEN 'REPLICATION' END,
+                                CASE WHEN pg_has_role('pg_read_server_files', 'MEMBER')
+                                    THEN 'pg_read_server_files' END,
+                                CASE WHEN pg_has_role('pg_write_server_files', 'MEMBER')
+                                    THEN 'pg_write_server_files' END,
+                                CASE WHEN pg_has_role('pg_execute_server_program', 'MEMBER')
+                                    THEN 'pg_execute_server_program' END)
+                            FROM pg_catalog.pg_roles WHERE rolname = current_user
+                            """,
+                            deadline=deadline,
+                        )
+                        row = cur.fetchone()
+                        if row and row[0]:
+                            info["warning"] = (
+                                f"Role has {row[0]}. Use a SELECT-only role."
+                            )
+                    except Exception:
+                        info["warning"] = "Could not check role privileges."
+                    return info
         except Exception as e:
             # Raw libpq errors embed host/port/user/dbname — log the detail for
             # the operator, return only a coarse category to the agent.
@@ -559,6 +661,7 @@ class DatabaseManager:
             raise ValueError("Empty query")
         if ";" in clean:
             raise ValueError("Multiple statements are not allowed")
+        with_identifiers = _strip_strings_and_comments(stripped, keep_identifiers=True)
 
         first_word = clean.split()[0].upper()
         if first_word == "EXPLAIN":
@@ -567,22 +670,12 @@ class DatabaseManager:
             raise ValueError(
                 f"Only SELECT/WITH/EXPLAIN/SHOW queries allowed, got: {first_word}"
             )
-        else:
-            # Defense-in-depth beyond the first-keyword whitelist: block
-            # data-modifying CTEs (WITH x AS (DELETE ...) SELECT ...) and
-            # dangerous functions even though the read-only transaction would
-            # also stop the writes. Checked on the stripped form so string
-            # literals / quoted identifiers / comments cannot false-positive.
-            if _WRITE_RE.search(clean):
-                raise ValueError(
-                    "Data-modifying statements are not allowed (if an "
-                    'identifier shares a keyword name, double-quote it: "update")'
-                )
-            if _BLOCKED_FUNC_RE.search(clean):
-                raise ValueError(
-                    "Query uses a blocked function (filesystem/large-object/"
-                    "dblink/set_config access is not allowed)"
-                )
+        elif _WRITE_RE.search(clean):
+            raise ValueError("Data-modifying statements are not allowed" + _WRITE_HINT)
+
+        # Quoting a function name does not change which function is called.
+        if _BLOCKED_FUNC_RE.search(with_identifiers):
+            raise ValueError("Query uses a blocked function")
         return stripped
 
     def query(self, database: str, sql: str, offset: int = 0) -> QueryResult:
@@ -590,39 +683,60 @@ class DatabaseManager:
         db = self.get_database(database)
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
-        limit = self._settings.row_limit
 
         with self._connect(db) as conn:
             with conn.cursor() as cur:
                 deadline = self._new_deadline()
-                self._execute(cur, sql, deadline=deadline)
+                return self._stream_page(cur, sql, offset=offset, deadline=deadline)
 
-                if cur.description is None:
-                    return QueryResult(columns=[], rows=[], row_count=0)
-
-                columns = [desc[0] for desc in cur.description]
-                # Result-level pagination: advancing the cursor works uniformly
-                # for SELECT/WITH/SHOW/EXPLAIN and never rewrites user SQL
-                # (which would break queries with their own LIMIT/ORDER BY).
-                # Skipped rows still cross the wire, so large offsets aren't free.
-                if offset:
-                    cur.fetchmany(offset)
-                rows = cur.fetchmany(limit + 1)
-
-                truncated = len(rows) > limit
-                if truncated:
-                    rows = rows[:limit]
-
-                rows = [list(row) for row in rows]
-                if self._settings.redact_sensitive:
-                    rows = _redact_rows(columns, rows)
-
-                return QueryResult(
-                    columns=columns,
-                    rows=rows,
-                    row_count=len(rows),
-                    truncated=truncated,
+    def _stream_page(
+        self, cur, sql: str, *, deadline: float, offset: int
+    ) -> QueryResult:
+        """Stream the original statement so parallel plans remain available."""
+        self._set_timeout(cur, deadline)
+        rows: list[list] = []
+        truncated = False
+        size = 0
+        # stream() uses the extended protocol even without parameters. Its
+        # default single-row mode lets us stop before buffering a whole page.
+        with closing(cur.stream(sql)) as stream:
+            for index, row in enumerate(stream):
+                if index < offset:
+                    continue
+                if len(rows) == self._settings.row_limit:
+                    truncated = True
+                    break
+                size += sum(
+                    len(cur.pgresult.get_value(0, i) or b"") for i in range(len(row))
                 )
+                if size > _MAX_QUERY_BYTES:
+                    if not rows:
+                        raise ValueError(
+                            f"One row exceeds the {_MAX_QUERY_BYTES:,} byte result limit. "
+                            "Select fewer columns or shorter values."
+                        )
+                    truncated = True
+                    break
+                rows.append(list(row))
+
+        description = cur.description
+        if description is None:
+            # An empty stream never sets description. Describe the unnamed
+            # statement left by stream() before any other SQL can replace it.
+            self._remaining_timeout_ms(deadline)
+            conn = cur.connection
+            metadata = conn.pgconn.describe_prepared(b"")
+            if metadata.status != psycopg.pq.ExecStatus.COMMAND_OK:
+                raise psycopg.errors.error_from_result(metadata, conn.info.encoding)
+            columns = [
+                metadata.fname(i).decode(conn.info.encoding)
+                for i in range(metadata.nfields)
+            ]
+        else:
+            columns = [desc[0] for desc in description]
+        if self._settings.redact_sensitive:
+            rows = _redact_rows(columns, rows)
+        return QueryResult(columns, rows, len(rows), truncated)
 
     def get_schema(self, database: str) -> list[TableInfo]:
         db = self.get_database(database)
@@ -843,7 +957,8 @@ class DatabaseManager:
         )
         col_stats["distinct"] = cur.fetchone()[0]
 
-        if data_type in NUMERIC_TYPES:
+        redact = self._settings.redact_sensitive and _is_sensitive_column(col_name)
+        if data_type in NUMERIC_TYPES and not redact:
             # Unbounded numeric: a (20,2) cast allows only 18 integer digits
             # and overflows on ordinary SUM/AVG over bigint columns.
             self._execute(
@@ -858,7 +973,7 @@ class DatabaseManager:
             col_stats["max"] = max_val
             col_stats["avg"] = float(avg_val) if avg_val is not None else None
 
-        elif data_type in TEMPORAL_TYPES:
+        elif data_type in TEMPORAL_TYPES and not redact:
             self._execute(
                 cur,
                 SQL("SELECT MIN({}), MAX({}) FROM {}").format(col, col, tbl),
@@ -877,7 +992,6 @@ class DatabaseManager:
                 ).format(col, tbl, col, col),
                 deadline=deadline,
             )
-            redact = self._settings.redact_sensitive and _is_sensitive_column(col_name)
             col_stats["top_values"] = [
                 {
                     "value": _REDACTED if redact else r[0],
@@ -905,7 +1019,9 @@ class DatabaseManager:
                     SQL("SELECT COUNT(*) FROM {}").format(tbl),
                     deadline=deadline,
                 )
-                row_count = cur.fetchone()[0]
+                count = cur.fetchone()
+                assert count is not None
+                row_count = count[0]
                 self._check_profile_row_limit(table, row_count)
 
                 self._execute(
@@ -979,6 +1095,11 @@ class DatabaseManager:
         self._validate_identifier(date_column)
         if value_column:
             self._validate_identifier(value_column)
+            if self._settings.redact_sensitive and _is_sensitive_column(value_column):
+                raise ValueError(
+                    f"Cannot aggregate sensitive value_column '{value_column}'. "
+                    "Omit value_column for counts only."
+                )
 
         period_map = {
             "day": "day",
@@ -1058,7 +1179,9 @@ class DatabaseManager:
                             f"'{col_types[value_column]}', expected a numeric type"
                         )
 
-                self._execute(cur, q, (period,), deadline=deadline)
+                self._execute(
+                    cur, q + SQL(" LIMIT %s"), (period, limit + 1), deadline=deadline
+                )
 
                 if cur.description is None:
                     return QueryResult(columns=[], rows=[], row_count=0)
@@ -1181,11 +1304,17 @@ class DatabaseManager:
                     )
                     outlier_count = cur.fetchone()[0]
                     if outlier_count > 0:
+                        detail = f"{outlier_count:,} outliers"
+                        if not (
+                            self._settings.redact_sensitive
+                            and _is_sensitive_column(col_name)
+                        ):
+                            detail += f" (IQR: {lower:.1f}..{upper:.1f})"
                         found.append(
                             {
                                 "type": "outliers",
                                 "column": col_name,
-                                "detail": f"{outlier_count:,} outliers (IQR: {lower:.1f}..{upper:.1f})",
+                                "detail": detail,
                             }
                         )
 
@@ -1255,7 +1384,9 @@ class DatabaseManager:
                     SQL("SELECT COUNT(*) FROM {}").format(tbl),
                     deadline=deadline,
                 )
-                row_count = cur.fetchone()[0]
+                count = cur.fetchone()
+                assert count is not None
+                row_count = count[0]
 
                 if row_count == 0:
                     return {
@@ -1553,11 +1684,12 @@ class DatabaseManager:
                     cur,
                     SQL("EXPLAIN (FORMAT JSON) ") + SQL(validated),
                     deadline=deadline,
+                    single_statement=True,
                 )
                 row = cur.fetchone()
 
         plan_doc = row[0] if row else None
-        node = {}
+        node: dict = {}
         if isinstance(plan_doc, list) and plan_doc and isinstance(plan_doc[0], dict):
             node = plan_doc[0].get("Plan", {}) or {}
         return {
