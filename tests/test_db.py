@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 from psycopg.sql import SQL, Identifier
 
+import dbecho.server as server
 from dbecho.db import (
     DatabaseManager,
     _MAX_FIND_RESULTS,
@@ -177,10 +178,56 @@ class TestValidateSql:
         result = DatabaseManager.validate_sql("EXPLAIN (FORMAT JSON) SELECT 1")
         assert result.startswith("EXPLAIN")
 
-    def test_explain_plain_delete_still_allowed(self):
-        # Plain EXPLAIN only plans (doesn't execute), so any body is fine.
-        result = DatabaseManager.validate_sql("EXPLAIN DELETE FROM users")
-        assert result.startswith("EXPLAIN")
+    def test_explain_plain_delete_blocked(self):
+        with pytest.raises(ValueError, match="only allowed with SELECT"):
+            DatabaseManager.validate_sql("EXPLAIN DELETE FROM users")
+
+    @pytest.mark.parametrize(
+        "options",
+        ['("analyze")', '("analyze" true)', '(verbose, "analyze")', "(COSTS OFF)"],
+    )
+    @pytest.mark.parametrize(
+        "body, error",
+        [
+            ("DELETE FROM t", "only allowed with SELECT"),
+            ("WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "data-modifying"),
+            ('SELECT pg_catalog."pg_terminate_backend"(NULL)', "blocked function"),
+        ],
+    )
+    def test_explain_checks_every_body_before_connect(self, options, body, error):
+        with patch.object(DatabaseManager, "_connect") as connect:
+            with pytest.raises(ValueError, match=error):
+                make_manager().query("test", f"EXPLAIN {options} {body}")
+            connect.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'EXPLAIN ("analyze" false, COSTS OFF) SELECT "delete" FROM t',
+            "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)",
+            "EXPLAIN (FORMAT JSON) (SELECT 1)",
+            "EXPLAIN VERBOSE SELECT(1)",
+            "EXPLAIN ANALYSE VERBOSE WITH x AS (SELECT 1) SELECT * FROM x",
+            "EXPLAIN ANALYZE(SELECT 1)",
+            "EXPLAIN VERBOSE(SELECT 1)",
+            "EXPLAIN ANALYSE VERBOSE(SELECT 1)",
+            "EXPLAIN (FORMAT JSON) SELECT 'pg_file_write(' /* DELETE */",
+        ],
+    )
+    def test_read_only_explain_forms(self, sql):
+        assert DatabaseManager.validate_sql(sql) == sql
+
+    def test_parenthesized_body_still_checked(self):
+        with pytest.raises(ValueError, match="data-modifying"):
+            DatabaseManager.validate_sql("EXPLAIN (SELECT * INTO tmp FROM t)")
+        with pytest.raises(ValueError, match="blocked function"):
+            DatabaseManager.validate_sql(
+                'EXPLAIN ("analyze") (SELECT pg_file_write(NULL))'
+            )
+        with pytest.raises(ValueError, match="data-modifying"):
+            DatabaseManager.validate_sql("EXPLAIN ANALYZE(SELECT 1 INTO tmp)")
+        with pytest.raises(ValueError, match="blocked function"):
+            DatabaseManager.validate_sql("EXPLAIN VERBOSE(SELECT pg_file_unlink(NULL))")
 
     def test_writable_cte_blocked(self):
         # PostgreSQL executes writes inside CTEs; first-keyword check alone
@@ -236,6 +283,14 @@ class TestValidateSql:
             DatabaseManager.validate_sql(
                 "SELECT * FROM dblink('host=evil', 'SELECT 1') AS t(x int)"
             )
+
+    @pytest.mark.parametrize("prefix", ["", "EXPLAIN ", "EXPLAIN (ANALYZE) "])
+    def test_dollar_in_identifier_is_not_a_keyword_boundary(self, prefix):
+        sql = prefix + "SELECT 1 AS last$update, 2 AS delete$count"
+        assert DatabaseManager.validate_sql(sql) == sql
+        with pytest.raises(ValueError, match='double-quote it: "update"'):
+            DatabaseManager.validate_sql(prefix + "SELECT 1 AS update")
+        assert DatabaseManager.validate_sql(prefix + 'SELECT 1 AS "update"')
 
     def test_write_keywords_in_identifiers_pass(self):
         # Keyword-lookalike identifiers must not false-positive (\b + stripping).
@@ -357,12 +412,44 @@ def mock_connection(cursor):
 
 
 class TestCheckConnection:
+    @pytest.mark.parametrize(
+        "privilege",
+        [
+            "SUPERUSER",
+            "REPLICATION",
+            "pg_read_server_files",
+            "pg_write_server_files",
+            "pg_execute_server_program",
+        ],
+    )
+    def test_privileged_connection_warns(self, privilege):
+        cur = MagicMock()
+        cur.fetchone.side_effect = [("PostgreSQL 16", "db"), ("7 MB",), (privilege,)]
+        with mock_connection(cur):
+            result = make_manager().check_connection("test")
+        assert result["status"] == "ok"
+        assert privilege in result["warning"]
+        assert privilege in cur.execute.call_args.args[0]
+
+    def test_restricted_role_probe_keeps_health_and_sanitizes_error(self):
+        cur = MagicMock()
+        cur.fetchone.side_effect = [
+            ("PostgreSQL 16", "db"),
+            ("7 MB",),
+            Exception("secret connection details"),
+        ]
+        with mock_connection(cur):
+            result = make_manager().check_connection("test")
+        assert result["status"] == "ok"
+        assert "privileges" in result["warning"] and "secret" not in str(result)
+
     def test_success(self):
         cur = MagicMock()
         cur.fetchone = MagicMock(
             side_effect=[
                 ("PostgreSQL 16.2, compiled by gcc", "testdb"),
                 ("120 MB",),
+                ("",),  # no elevated privileges
             ]
         )
 
@@ -374,6 +461,7 @@ class TestCheckConnection:
         assert "PostgreSQL 16.2" in result["version"]
         assert result["database"] == "testdb"
         assert result["size"] == "120 MB"
+        assert "warning" not in result
 
     def test_size_fails_gracefully(self):
         cur = MagicMock()
@@ -383,7 +471,7 @@ class TestCheckConnection:
                 raise Exception("permission denied")
 
         cur.execute = MagicMock(side_effect=fake_execute)
-        cur.fetchone = MagicMock(return_value=("PostgreSQL 16.2, compiled", "testdb"))
+        cur.fetchone.side_effect = [("PostgreSQL 16.2, compiled", "testdb"), ("",)]
 
         conn = MagicMock()
         conn.cursor.return_value.__enter__ = MagicMock(return_value=cur)
@@ -415,10 +503,85 @@ class TestCheckConnection:
 
 
 class TestQuery:
+    @pytest.mark.parametrize(
+        "call", ["pg_file_write(NULL)", "pg_drop_replication_slot(NULL)"]
+    )
+    def test_blocked_calls_never_reach_a_connection(self, call, monkeypatch):
+        monkeypatch.setattr(server, "_manager", make_manager())
+        sql = f"SELECT {call}"
+        with patch.object(DatabaseManager, "_connect") as connect:
+            assert "blocked function" in server.query("test", sql)
+            assert "blocked function" in server.compare(sql)
+            assert "blocked function" in server.explain("test", sql)
+            connect.assert_not_called()
+
+    def test_fetch_stops_after_page_and_lookahead(self):
+        cur = MagicMock()
+        cur.description = [("id",)]
+        closed = []
+
+        def stream(sql):
+            try:
+                yield (1,)
+                yield (2,)
+                yield (3,)
+                pytest.fail("read past row_limit + 1")
+            finally:
+                closed.append(True)
+
+        cur.stream.side_effect = stream
+        with mock_connection(cur):
+            result = make_manager(row_limit=2).query("test", "SELECT id FROM t")
+
+        assert result.rows == [[1], [2]] and result.truncated
+        assert closed == [True]
+        cur.stream.assert_called_once_with("SELECT id FROM t")
+        assert cur.execute.call_count == 1
+        assert "SET LOCAL statement_timeout" in repr(cur.execute.call_args)
+
+    def test_empty_stream_describes_the_statement_without_reexecuting(self):
+        cur = MagicMock()
+        cur.description = None
+        cur.connection.info.encoding = "utf-8"
+        describe = cur.connection.pgconn.describe_prepared
+        describe.return_value.status = psycopg.pq.ExecStatus.COMMAND_OK
+        describe.return_value.nfields = 2
+        describe.return_value.fname.side_effect = [b"id", "café".encode()]
+        sql = 'SELECT 1 AS id, 2 AS "café" WHERE false'
+        with mock_connection(cur):
+            result = make_manager().query("test", sql)
+        assert result.columns == ["id", "café"]
+        assert result.rows == [] and not result.truncated
+        cur.stream.assert_called_once_with(sql)
+        describe.assert_called_once_with(b"")
+        assert cur.execute.call_count == 1
+        assert "SET LOCAL statement_timeout" in repr(cur.execute.call_args)
+
+    def test_large_cells_bound_the_page_even_below_row_limit(self, monkeypatch):
+        monkeypatch.setattr("dbecho.db._MAX_QUERY_BYTES", 6)
+        cur = MagicMock()
+        cur.description = [("value",)]
+        cur.pgresult.get_value.return_value = b"abc"
+        cur.stream.return_value = ((s,) for s in ("abc", "abc", "abc"))
+        with mock_connection(cur):
+            result = make_manager().query("test", "SELECT value FROM t")
+        assert result.rows == [["abc"], ["abc"]] and result.truncated
+
+    def test_oversized_first_row_does_not_suggest_same_offset(self, monkeypatch):
+        monkeypatch.setattr("dbecho.db._MAX_QUERY_BYTES", 2)
+        monkeypatch.setattr(server, "_manager", make_manager())
+        cur = MagicMock()
+        cur.description = [("value",)]
+        cur.pgresult.get_value.return_value = b"abc"
+        cur.stream.return_value = ((s,) for s in ("abc",))
+        with mock_connection(cur):
+            output = server.query("test", "SELECT value FROM t")
+        assert "Query error" in output and "byte" in output and "offset=" not in output
+
     def test_basic_query(self):
         cur = MagicMock()
         cur.description = [("id",), ("name",)]
-        cur.fetchmany = MagicMock(return_value=[(1, "Alice"), (2, "Bob")])
+        cur.stream.return_value = (r for r in [(1, "Alice"), (2, "Bob")])
 
         with mock_connection(cur):
             mgr = make_manager()
@@ -432,8 +595,8 @@ class TestQuery:
     def test_truncation(self):
         cur = MagicMock()
         cur.description = [("id",)]
-        # row_limit=2, fetchmany(3) returns 3 rows → truncated
-        cur.fetchmany = MagicMock(return_value=[(1,), (2,), (3,)])
+        # row_limit=2, the third row signals truncation.
+        cur.stream.return_value = ((n,) for n in (1, 2, 3))
 
         with mock_connection(cur):
             mgr = make_manager(row_limit=2)
@@ -445,10 +608,13 @@ class TestQuery:
     def test_no_results(self):
         cur = MagicMock()
         cur.description = None
+        metadata = cur.connection.pgconn.describe_prepared.return_value
+        metadata.status = psycopg.pq.ExecStatus.COMMAND_OK
+        metadata.nfields = 0
 
         with mock_connection(cur):
             mgr = make_manager()
-            result = mgr.query("test", "SELECT 1")
+            result = mgr.query("test", "SELECT WHERE false")
 
         assert result.columns == []
         assert result.rows == []
@@ -596,6 +762,18 @@ class TestGetTableStats:
 
 
 class TestGetTrend:
+    def test_database_limits_results_to_page_and_lookahead(self):
+        cur = MagicMock()
+        cur.description = [("period",), ("count",)]
+        cur.fetchone.return_value = (1,)
+        cur.fetchall.return_value = [("created_at", "date")]
+        cur.fetchmany.return_value = [("2025-01-01", 5), ("2025-02-01", 7)]
+        with mock_connection(cur):
+            result = make_manager(row_limit=1).get_trend("test", "t", "created_at")
+        assert result.rows == [["2025-01-01", 5]] and result.truncated
+        query, params = cur.execute.call_args.args
+        assert "LIMIT %s" in repr(query) and params == ("month", 2)
+
     def test_basic_trend(self):
         # Strict side_effect sequences: an added/missing/reordered fetch in
         # get_trend surfaces as StopIteration instead of silently passing.
@@ -861,6 +1039,18 @@ class TestFindAnomalies:
 
 
 class TestTimeoutBudget:
+    def test_empty_stream_and_description_share_deadline(self):
+        cur = MagicMock()
+        cur.description = None
+        with (
+            mock_connection(cur),
+            patch("dbecho.db.time.monotonic", side_effect=[0.0, 1.0, 11.0]),
+        ):
+            with pytest.raises(TimeoutError, match="10s query timeout"):
+                make_manager(query_timeout=10).query("test", "SELECT 1 WHERE false")
+        cur.stream.assert_called_once_with("SELECT 1 WHERE false")
+        cur.connection.pgconn.describe_prepared.assert_not_called()
+
     def test_execute_rejects_expired_deadline(self):
         mgr = make_manager()
         cur = MagicMock()
@@ -1140,6 +1330,105 @@ class TestSchemaScoping:
 
 
 class TestRedaction:
+    CAMEL_SECRETS = ["accessToken", "sessionToken", "clientSecret", "apiKey"]
+    SNAKE_SECRETS = ["access_token", "session_token", "client_secret", "api_key"]
+
+    @pytest.mark.parametrize(
+        "secrets, metrics",
+        [
+            (CAMEL_SECRETS, ["tokenUsage", "costPerToken", "tokenCount7d"]),
+            (SNAKE_SECRETS, ["token_usage", "cost_per_token", "token_count_7d"]),
+        ],
+    )
+    def test_metrics_and_secrets_in_query_and_sample(
+        self, monkeypatch, secrets, metrics
+    ):
+        monkeypatch.setattr(server, "_manager", make_manager())
+        cur = MagicMock()
+        columns = secrets + metrics + ["tokenCount", "passwordChangedAt"]
+        cur.description = [(name,) for name in columns]
+        row = ("hidden",) * len(secrets) + (113, 224, 335, 12, "2025-01-01")
+        cur.fetchone.return_value = (1,)
+        cur.fetchall.return_value = [row]
+        cur.stream.return_value = (r for r in [row])
+        with mock_connection(cur):
+            query = server.query("test", "SELECT * FROM users", format="json")
+            sample = server.sample("test", "users")
+        for output in (query, sample):
+            assert "hidden" not in output and output.count("<redacted>") == len(secrets)
+            assert all(str(n) in output for n in (113, 224, 335))
+            assert "12" in output and "2025-01-01" in output
+
+    @pytest.mark.parametrize("name", ["otp", "cvv", "ssn", "userOTP"])
+    def test_sensitive_numeric_stats_omit_values(self, name, monkeypatch):
+        monkeypatch.setattr(server, "_manager", make_manager())
+        cur = MagicMock()
+        cur.fetchall.return_value = [(name, "numeric")]
+        cur.fetchone.side_effect = [(1,), (1,), (0,), (1,), (481516, 481516, 481516)]
+        with mock_connection(cur):
+            output = server.analyze("test", "users")
+        assert f"{name} (numeric)" in output and "distinct: 1" in output
+        assert "481516" not in output and "avg:" not in output
+        assert not any("MIN(" in repr(c) for c in cur.execute.call_args_list)
+
+    @pytest.mark.parametrize("name", CAMEL_SECRETS + SNAKE_SECRETS)
+    def test_sensitive_text_stats_render_only_marker(self, name, monkeypatch):
+        monkeypatch.setattr(server, "_manager", make_manager())
+        cur = MagicMock()
+        cur.fetchall.side_effect = [[(name, "text")], [("hidden", 1)]]
+        cur.fetchone.side_effect = [(1,), (1,), (0,), (1,)]
+        with mock_connection(cur):
+            output = server.analyze("test", "users")
+        assert "top: <redacted>" in output and "hidden" not in output
+
+    def test_sensitive_outliers_report_counts_without_bounds(self, monkeypatch):
+        monkeypatch.setattr(server, "_manager", make_manager())
+        cur = MagicMock()
+        cur.fetchall.return_value = [("userOTP", "integer")]
+        cur.fetchone.side_effect = [(1,), (100,), (0,), (60,), (10, 30), (3,)]
+        with mock_connection(cur):
+            output = server.anomalies("test", "users")
+        assert "3 outliers" in output and "IQR" not in output
+
+    @pytest.mark.parametrize("name", ["otp", "cardCVV"] + CAMEL_SECRETS + SNAKE_SECRETS)
+    def test_sensitive_trend_rejected_before_connect(self, name, monkeypatch):
+        monkeypatch.setattr(server, "_manager", make_manager())
+        with patch.object(DatabaseManager, "_connect") as connect:
+            output = server.trend("test", "users", "created", name, format="json")
+        assert "Trend error" in output and "sensitive" in output
+        connect.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "name, redact",
+        [
+            ("otp", False),
+            ("tokenCount", True),
+            ("amount", True),
+            ("tokenUsage", True),
+            ("costPerToken", True),
+            ("tokenCount7d", True),
+            ("token_usage", True),
+            ("cost_per_token", True),
+            ("token_count7d", True),
+            ("token_count_7d", True),
+        ],
+    )
+    def test_numeric_stats_and_trends_still_available(self, name, redact):
+        cur = MagicMock()
+        cur.description = [("period",), ("count",), ("avg_value",), ("total",)]
+        cur.fetchone.side_effect = [(1,), (1,), (0,), (1,), (42, 42, 42), (1,)]
+        cur.fetchall.side_effect = [
+            [(name, "integer")],
+            [("created", "date"), (name, "integer")],
+        ]
+        cur.fetchmany.return_value = [("2025-01-01", 1, 42, 42)]
+        with mock_connection(cur):
+            mgr = make_manager(redact_sensitive=redact)
+            stats = mgr.get_table_stats("test", "users")
+            trend = mgr.get_trend("test", "users", "created", name)
+        assert stats["columns"][name]["avg"] == 42
+        assert trend.rows == [["2025-01-01", 1, 42, 42]]
+
     def test_is_sensitive_column(self):
         for name in [
             "password",
@@ -1156,6 +1445,8 @@ class TestRedaction:
             "otp_code",
             "credential",
             "ssn",
+            "APIKey",
+            "PassWord",
         ]:
             assert _is_sensitive_column(name), name
 
@@ -1185,6 +1476,8 @@ class TestRedaction:
             "is_password",
             "otp_enabled",
             "token_expires_at",
+            "hasPassword",
+            "OTPEnabled",
             "login_attempts",
         ]:
             assert not _is_sensitive_column(name), name
@@ -1192,7 +1485,7 @@ class TestRedaction:
     def test_query_redacts_sensitive_columns(self):
         cur = MagicMock()
         cur.description = [("id",), ("password_hash",), ("email",)]
-        cur.fetchmany = MagicMock(return_value=[(1, "bcrypt$abc", "a@b.c")])
+        cur.stream.return_value = (r for r in [(1, "bcrypt$abc", "a@b.c")])
 
         with mock_connection(cur):
             mgr = make_manager()
@@ -1203,7 +1496,7 @@ class TestRedaction:
     def test_query_redaction_keeps_nulls(self):
         cur = MagicMock()
         cur.description = [("token",)]
-        cur.fetchmany = MagicMock(return_value=[(None,), ("tok123",)])
+        cur.stream.return_value = ((value,) for value in (None, "tok123"))
 
         with mock_connection(cur):
             mgr = make_manager()
@@ -1214,7 +1507,7 @@ class TestRedaction:
     def test_query_redaction_can_be_disabled(self):
         cur = MagicMock()
         cur.description = [("password",)]
-        cur.fetchmany = MagicMock(return_value=[("hunter2",)])
+        cur.stream.return_value = (r for r in [("hunter2",)])
 
         with mock_connection(cur):
             mgr = make_manager(redact_sensitive=False)
@@ -1236,28 +1529,39 @@ class TestRedaction:
 
 
 class TestQueryOffset:
-    def test_offset_advances_cursor_before_fetch(self):
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT id FROM t ORDER BY id",
+            "WITH x AS (SELECT id FROM t) SELECT id FROM x",
+            "SHOW ALL",
+            "EXPLAIN SELECT id FROM t",
+        ],
+    )
+    def test_offset_skips_streamed_rows_before_counting_the_page(self, sql):
         cur = MagicMock()
         cur.description = [("id",)]
-        cur.fetchmany = MagicMock(side_effect=[[(1,), (2,)], [(3,), (4,)]])
+        cur.stream.return_value = ((n,) for n in (1, 2, 3, 4, 5))
 
         with mock_connection(cur):
-            mgr = make_manager()
-            result = mgr.query("test", "SELECT id FROM t ORDER BY id", offset=2)
+            result = make_manager(row_limit=2).query("test", sql, offset=2)
 
-        assert cur.fetchmany.call_args_list[0][0][0] == 2
+        cur.stream.assert_called_once_with(sql)
+        cur.fetchmany.assert_not_called()
         assert result.rows == [[3], [4]]
+        assert result.truncated
 
     def test_no_extra_fetch_without_offset(self):
         cur = MagicMock()
         cur.description = [("id",)]
-        cur.fetchmany = MagicMock(return_value=[(1,)])
+        cur.stream.return_value = (r for r in [(1,)])
 
         with mock_connection(cur):
             mgr = make_manager()
             mgr.query("test", "SELECT id FROM t")
 
-        assert cur.fetchmany.call_count == 1
+        cur.stream.assert_called_once_with("SELECT id FROM t")
+        assert cur.execute.call_count == 1
 
     def test_negative_offset_rejected(self):
         mgr = make_manager()
@@ -2221,6 +2525,29 @@ class TestValidatorBypasses:
             "query_to_xml('select 1', true, true, '')",
             "ts_stat('select 1')",
             "pg_terminate_backend(1)",
+            'pg_catalog."pg_file_write"(NULL, NULL, false)',
+            "pg_file_rename(NULL, NULL, NULL)",
+            "pg_file_sync(NULL)",
+            "pg_file_unlink(NULL)",
+            "pg_file_read(NULL, NULL, NULL)",
+            "pg_file_length(NULL)",
+            "pg_logfile_rotate()",
+            "pg_catalog.pg_drop_replication_slot /* comment */ (NULL)",
+            "pg_logdir_ls()",
+            "pg_create_logical_replication_slot(NULL, NULL)",
+            "pg_copy_physical_replication_slot(NULL, NULL)",
+            "pg_replication_slot_advance(NULL, NULL)",
+            "pg_replication_origin_session_setup(NULL)",
+            "pg_sync_replication_slots()",
+            "pg_logical_emit_message(NULL, NULL, NULL)",
+            "pg_logical_slot_get_changes(NULL, NULL, NULL)",
+            'pg_catalog."pg_logical_slot_get_binary_changes"(NULL, NULL, NULL)',
+            "pg_wal_replay_pause()",
+            "pg_wal_replay_resume()",
+            "pg_backup_start(NULL)",
+            "pg_stat_reset()",
+            "pg_stat_reset_shared(NULL)",
+            "pg_stat_reset_single_table_counters(NULL)",
         ],
     )
     @pytest.mark.parametrize("prefix", ["SELECT ", "EXPLAIN ANALYZE SELECT "])
@@ -2238,6 +2565,16 @@ class TestValidatorBypasses:
             'SELECT "update", "pg_read_file" FROM t',
             "SELECT dblink_count, set_config_value, lo_id FROM t",
             "SELECT pg_size_pretty(pg_database_size('x'))",
+            'SELECT pg_file_write, "pg_drop_replication_slot" FROM audit',
+            "WITH pg_file_sizes(bytes) AS (SELECT 1) SELECT * FROM pg_file_sizes",
+            'SELECT 1 AS "pg_file_size (bytes)"',
+            "SELECT * FROM pg_logical_slot_peek_changes('slot', NULL, 1)",
+            'SELECT * FROM pg_catalog."pg_logical_slot_peek_binary_changes"(NULL, NULL, 1)',
+            'SELECT 1 AS "pg_wal_replay_time (ms)", 2 AS "pg_stat_reset_time (s)"',
+            "SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn()",
+            "SELECT pg_replication_origin_oid('origin'), pg_replication_origin_session_is_setup()",
+            "SELECT pg_backup_start_time()",
+            "SELECT 'pg_drop_replication_slot(' /* pg_file_write( */",
             r"SELECT E'line\n' || 'it''s' FROM t",
             "SELECT $q$ ; DELETE $q$",
         ],
@@ -2261,7 +2598,12 @@ class TestServerRefusesMultipleStatements:
     @pytest.fixture
     def mgr(self):
         dsn = os.environ["DBECHO_TEST_DSN"]
-        return DatabaseManager(Config(databases=[DatabaseConfig(name="t", url=dsn)]))
+        return DatabaseManager(
+            Config(
+                databases=[DatabaseConfig(name="t", url=dsn)],
+                settings=Settings(row_limit=2),
+            )
+        )
 
     def test_batch_is_refused_and_writes_nothing(self, mgr, monkeypatch):
         monkeypatch.setattr(DatabaseManager, "validate_sql", staticmethod(lambda s: s))
@@ -2274,6 +2616,50 @@ class TestServerRefusesMultipleStatements:
                 "t", "SELECT 1; COMMIT; BEGIN READ WRITE; CREATE TABLE pwned(); COMMIT"
             )
         assert mgr.query("t", "SELECT to_regclass('pwned')").rows == [[None]]
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SHOW transaction_read_only",
+            "EXPLAIN SELECT 1",
+        ],
+    )
+    def test_streams_use_extended_protocol(self, mgr, monkeypatch, sql):
+        monkeypatch.setattr(DatabaseManager, "validate_sql", staticmethod(lambda s: s))
+        with pytest.raises(psycopg.Error, match="multiple commands"):
+            mgr.query("t", sql + "; SELECT 2")
+
+    def test_stream_stops_after_lookahead(self, mgr):
+        # The client must stop before consuming the fourth row's error.
+        result = mgr.query("t", "SELECT 12 / (4 - i) FROM generate_series(1,4) i")
+        assert result.rows == [[4], [6]] and result.truncated
+        assert mgr.query(
+            "t", "SELECT current_setting('transaction_read_only')"
+        ).rows == [["on"]]
+
+    def test_stream_has_no_named_cursor_and_keeps_empty_columns(self, mgr):
+        result = mgr.query("t", "SELECT count(*) FROM pg_cursors WHERE name <> ''")
+        assert result.rows == [[0]]
+        empty = mgr.query("t", 'SELECT 1 AS id, 2 AS "café" WHERE false')
+        assert empty.columns == ["id", "café"] and empty.rows == []
+
+    def test_show_and_explain_offsets(self, mgr):
+        for sql in ("SHOW ALL", "EXPLAIN VERBOSE SELECT 1"):
+            first = mgr.query("t", sql)
+            second = mgr.query("t", sql, offset=1)
+            assert second.columns == first.columns
+            assert second.rows[0] == first.rows[1]
+
+    def test_ordered_pages_and_empty_result_keep_metadata(self, mgr):
+        sql = (
+            "/* page */ WITH x AS (SELECT generate_series(1,5) AS n) "
+            "SELECT * FROM x ORDER BY n LIMIT 4"
+        )
+        page = mgr.query("t", sql, offset=2)
+        assert page.rows == [[3], [4]] and not page.truncated
+        empty = mgr.query("t", sql, offset=10)
+        assert empty.columns == ["n"] and empty.rows == [] and not empty.truncated
 
     def test_every_allowed_statement_kind_still_works(self, mgr):
         assert mgr.query("t", "SELECT 1").rows == [[1]]
